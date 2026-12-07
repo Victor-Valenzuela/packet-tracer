@@ -4,11 +4,19 @@ export type DeviceKind = "router" | "switch" | "pc" | "server" | "internet" | "a
 export interface SubIf {
   vlan: number;
   ip: string;
+  /** IPv6 address in CIDR notation, e.g. "2001:DB8:20::1/64". */
+  ip6?: string;
 }
 
 export interface PortCfg {
   /** Router: IP in CIDR notation, e.g. "10.0.12.1/30". */
   ip?: string;
+  /** Router or routed switch port: IPv6 address in CIDR notation, e.g. "2001:DB8:10::1/64". */
+  ip6?: string;
+  /** Link-local address of the port ("FE80::1"). Can be the same on every port of a device. */
+  ll6?: string;
+  /** Router: answer clients with the "other configuration" flag and serve stateless DHCPv6 here. */
+  dhcp6?: boolean;
   /** Router: 802.1Q subinterfaces. When present, `ip` is ignored. */
   subifs?: SubIf[];
   /**
@@ -88,6 +96,17 @@ export interface DhcpServer {
   pools: DhcpPool[];
 }
 
+/** Stateless DHCPv6 pool of a router. Interfaces opt in with `PortCfg.dhcp6`. */
+export interface Dhcp6Cfg {
+  /** Name of the pool. Default "STATELESS". */
+  pool?: string;
+  dns: string;
+  domain?: string;
+}
+
+/** Which address family the topology uses. Data of the other family is kept but ignored. */
+export type IpVersion = "v4" | "v6" | "dual";
+
 export interface Device {
   id: string;
   kind: DeviceKind;
@@ -108,6 +127,17 @@ export interface Device {
   gateway?: string;
   /** Host (pc/server): takes its address from DHCP instead of a fixed `ip`. */
   useDhcp?: boolean;
+  /** Host: IPv6 address. Empty with `ip6Auto` (SLAAC). */
+  ip6?: string;
+  gateway6?: string;
+  /** Host with a fixed IPv6 address: DNS server it uses. */
+  dns6?: string;
+  /** Host: builds its own IPv6 address from the router prefix (SLAAC). */
+  ip6Auto?: boolean;
+  /** Host: uses a fixed IPv6 address (set even before the address is typed). */
+  ip6Static?: boolean;
+  /** Router: stateless DHCPv6 (DNS and domain only; the address comes from SLAAC). */
+  dhcp6?: Dhcp6Cfg;
   /** Router, multilayer switch or server acting as DHCP server. */
   dhcpServer?: DhcpServer;
   /** Router: connects the network to Internet. */
@@ -190,6 +220,8 @@ export interface Redundancy {
 export interface Topology {
   devices: Device[];
   links: Link[];
+  /** Missing in data saved by older versions: IPv4. */
+  ipVersion?: IpVersion;
   redundancy?: Redundancy;
   routing?: RoutingCfg;
   policy?: NetPolicy;

@@ -2,6 +2,7 @@ import type { Dict } from "../i18n";
 import { ifaceFull, isL3Device, isL3Switch, isRadioPort, modelById } from "./catalog";
 import { analyze, bundlePorts, classfulNet, connectedPorts, getDevice, ifaceKey, peerOf, type Analysis, type DhcpPoolPlan, type RouterIface } from "./analyze";
 import { ipToInt, maskStr, parseCidr, intToIp, wildcardStr } from "./net";
+import { fmtIp6, parseCidr6, parseIp6, text6, usesV4, usesV6 } from "./ipv6";
 import type { Block, Device, DeviceGuide, Line, Settings, Topology } from "./types";
 
 const L = (text: string, why?: string, indent = 0): Line => ({ text, why, indent });
@@ -87,6 +88,35 @@ function dynBlock(d: Device, an: Analysis, t: Dict): Block | null {
   if (p.originate) lines.push(L("default-information originate", t.why.originate, 1));
   lines.push(L("exit", undefined, 1));
   return { id: "dynamic", title: p.protocol === "rip" ? t.blocks.rip : t.blocks.ospf, lines };
+}
+
+/** `ipv6 address ...` lines of one interface: the global address and, when set, the link-local one. */
+const v6AddrLines = (ip6: string | undefined, ll6: string | undefined, t: Dict, first: boolean): Line[] => {
+  const out: Line[] = [];
+  const c = parseCidr6(ip6);
+  if (c) out.push(L(`ipv6 address ${text6(c)}`, first ? t.why.v6Addr : undefined, 1));
+  const ll = parseIp6(ll6);
+  if (ll !== null) out.push(L(`ipv6 address ${fmtIp6(ll)} link-local`, first ? t.why.v6Ll : undefined, 1));
+  return out;
+};
+
+/** Name of the stateless DHCPv6 pool of a router. */
+const pool6Name = (d: Device) => (d.dhcp6?.pool?.trim() || "STATELESS").replace(/\s+/g, "-");
+
+/** Stateless DHCPv6 pool: only DNS and domain, the address still comes from SLAAC. */
+function dhcp6Block(d: Device, topo: Topology, t: Dict): Block | null {
+  if (!usesV6(topo) || d.kind !== "router") return null;
+  const dns = d.dhcp6?.dns?.trim();
+  if (!dns || !Object.values(d.ports).some((p) => p.dhcp6)) return null;
+  const a = parseIp6(dns);
+  const lines: Line[] = [
+    L(`ipv6 dhcp pool ${pool6Name(d)}`, t.why.dhcp6Pool),
+    L(`dns-server ${a !== null ? fmtIp6(a) : dns}`, t.why.dhcp6Dns, 1),
+  ];
+  const domain = d.dhcp6?.domain?.trim();
+  if (domain) lines.push(L(`domain-name ${domain.replace(/\s+/g, "")}`, t.why.dhcp6Domain, 1));
+  lines.push(L("exit", undefined, 1));
+  return { id: "dhcp6", title: t.blocks.dhcp6, lines };
 }
 
 /** `show standby brief` on a device that takes part in an HSRP group. */
@@ -273,6 +303,11 @@ function routerGuide(d: Device, topo: Topology, s: Settings, t: Dict, an: Analys
   const ifLines: Line[] = [];
   const subLines: Line[] = [];
   const edge = an.edges.get(d.id);
+  const v4on = usesV4(topo);
+  const v6on = usesV6(topo);
+  const hasV6 = v6on && an.v6.ifaces.some((i) => i.deviceId === d.id);
+  let firstV6 = true;
+  let firstFlag = true;
   let firstInside = true;
   const natLine = (inside: boolean) => {
     const first = inside && firstInside;
@@ -292,11 +327,19 @@ function routerGuide(d: Device, topo: Topology, s: Settings, t: Dict, an: Analys
         subLines.push(L(`interface ${ifaceFull(port)}.${sub.vlan}`));
         subLines.push(L(`description ${t.comments.vlan}_${sub.vlan}`, undefined, 1));
         subLines.push(L(`encapsulation dot1Q ${sub.vlan}`, t.why.dot1q, 1));
-        subLines.push(
-          c
-            ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, t.why.subIp, 1)
-            : NOTE("ip address ?", 1),
-        );
+        if (v4on) {
+          subLines.push(
+            c
+              ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, t.why.subIp, 1)
+              : NOTE("ip address ?", 1),
+          );
+        }
+        if (v6on) {
+          const lines6 = v6AddrLines(sub.ip6, undefined, t, firstV6);
+          if (lines6.length) firstV6 = false;
+          else if (!v4on) lines6.push(NOTE("ipv6 address ?", 1));
+          subLines.push(...lines6);
+        }
         subLines.push(...helperLines(an, d.id, ifaceKey({ port, vlan: sub.vlan }), t));
         subLines.push(...hsrpLines(an, d.id, ifaceKey({ port, vlan: sub.vlan }), t));
         if (edge?.nat) subLines.push(natLine(true));
@@ -304,9 +347,22 @@ function routerGuide(d: Device, topo: Topology, s: Settings, t: Dict, an: Analys
       }
     } else {
       const c = parseCidr(cfg.ip);
-      ifLines.push(
-        c ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, t.why.ifaceIp, 1) : NOTE("ip address ?", 1),
-      );
+      if (v4on) {
+        ifLines.push(
+          c ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, t.why.ifaceIp, 1) : NOTE("ip address ?", 1),
+        );
+      }
+      if (v6on) {
+        const lines6 = v6AddrLines(cfg.ip6, cfg.ll6, t, firstV6);
+        if (lines6.length) firstV6 = false;
+        else if (!v4on) lines6.push(NOTE("ipv6 address ?", 1));
+        ifLines.push(...lines6);
+        if (cfg.dhcp6 && d.dhcp6?.dns?.trim()) {
+          ifLines.push(L("ipv6 nd other-config-flag", firstFlag ? t.why.v6OFlag : undefined, 1));
+          ifLines.push(L(`ipv6 dhcp server ${pool6Name(d)}`, firstFlag ? t.why.v6DhcpServer : undefined, 1));
+          firstFlag = false;
+        }
+      }
       ifLines.push(...helperLines(an, d.id, ifaceKey({ port }), t));
       ifLines.push(...hsrpLines(an, d.id, ifaceKey({ port }), t));
       if (edge?.nat) ifLines.push(natLine(port !== edge.wanPort));
@@ -314,6 +370,10 @@ function routerGuide(d: Device, topo: Topology, s: Settings, t: Dict, an: Analys
       ifLines.push(L("exit", undefined, 1));
     }
   }
+  // IPv6: routing is switched on first, and the DHCPv6 pool exists before an interface points to it.
+  if (hasV6) blocks.push({ id: "ipv6", title: t.blocks.ipv6, lines: [L("ipv6 unicast-routing", t.why.v6Routing)] });
+  const pool6 = dhcp6Block(d, topo, t);
+  if (pool6) blocks.push(pool6);
   if (ifLines.length) blocks.push({ id: "interfaces", title: t.blocks.interfaces, lines: ifLines });
   if (subLines.length) blocks.push({ id: "subifs", title: t.blocks.subifs, lines: subLines });
   const dhcpBlock = dhcpCliBlock(d, an, t);
@@ -351,8 +411,18 @@ function routerGuide(d: Device, topo: Topology, s: Settings, t: Dict, an: Analys
     lines: [
       L("end"),
       L("write memory", t.why.save),
-      L("show ip interface brief", t.verify.cmdIface),
-      L("show ip route", t.verify.cmdRoute),
+      ...(v4on ? [L("show ip interface brief", t.verify.cmdIface), L("show ip route", t.verify.cmdRoute)] : []),
+      ...(hasV6
+        ? [
+            L("show ipv6 interface brief", t.verify.cmdIface6),
+            ...Object.entries(d.ports)
+              .filter(([p, c]) => c.dhcp6 && connected.includes(p) && pool6)
+              .map(([p]) => L(`show ipv6 interface ${ifaceFull(p)}`, t.verify.cmdIface6Detail)),
+            L("show ipv6 route", t.verify.cmdRoute6),
+            L("show ipv6 neighbors", t.verify.cmdNeighbors),
+          ]
+        : []),
+      ...(pool6 ? [L("show ipv6 dhcp pool", t.verify.cmdDhcp6Pool), L("show ipv6 dhcp interface", t.verify.cmdDhcp6If)] : []),
       ...dynVerify(d, an, t),
       ...standbyVerify(d, an, t),
       ...(dhcpBlock ? [L("show ip dhcp binding", t.verify.cmdDhcp)] : []),
@@ -393,14 +463,27 @@ function switchGuide(
   }
 
   if (l3) {
-    blocks.push({ id: "routing", title: t.blocks.routing, lines: [L("ip routing", t.why.ipRouting)] });
+    const v4on = usesV4(topo);
+    const v6on = usesV6(topo);
+    const has6 = v6on && an.v6.ifaces.some((i) => i.deviceId === d.id);
+    const routingLines: Line[] = [];
+    if (v4on) routingLines.push(L("ip routing", t.why.ipRouting));
+    if (has6) {
+      if (s.target === "real") routingLines.push(NOTE(t.why.sdmDual));
+      routingLines.push(L("ipv6 unicast-routing", t.why.v6Routing));
+    }
+    if (routingLines.length) blocks.push({ id: "routing", title: t.blocks.routing, lines: routingLines });
     const sv = [...(d.svis ?? [])].sort((a, b) => a.vlan - b.vlan);
     if (sv.length) {
       const lines: Line[] = [];
       sv.forEach((x, i) => {
         const c = parseCidr(x.ip);
         lines.push(L(`interface vlan ${x.vlan}`, i === 0 ? t.why.svIface : undefined));
-        lines.push(c ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, undefined, 1) : NOTE("ip address ?", 1));
+        if (v4on) lines.push(c ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, undefined, 1) : NOTE("ip address ?", 1));
+        if (v6on) {
+          const l6 = v6AddrLines(x.ip6, undefined, t, i === 0);
+          lines.push(...(l6.length || v4on ? l6 : [NOTE("ipv6 address ?", 1)]));
+        }
         lines.push(...helperLines(an, d.id, ifaceKey({ port: `Vlan${x.vlan}`, vlan: x.vlan }), t));
         lines.push(...hsrpLines(an, d.id, ifaceKey({ port: `Vlan${x.vlan}`, vlan: x.vlan }), t));
         lines.push(L("no shutdown", undefined, 1));
@@ -416,7 +499,11 @@ function switchGuide(
       routed.push(L(`interface ${ifaceFull(port)}`));
       if (dsc) routed.push(L(dsc, undefined, 1));
       routed.push(L("no switchport", firstRouted ? t.why.routedPort : undefined, 1));
-      routed.push(c ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, undefined, 1) : NOTE("ip address ?", 1));
+      if (v4on) routed.push(c ? L(`ip address ${intToIp(c.ip)} ${maskStr(c.prefix)}`, undefined, 1) : NOTE("ip address ?", 1));
+      if (v6on) {
+        const l6 = v6AddrLines(d.ports[port]?.ip6, d.ports[port]?.ll6, t, firstRouted);
+        routed.push(...(l6.length || v4on ? l6 : [NOTE("ipv6 address ?", 1)]));
+      }
       routed.push(L("no shutdown", undefined, 1));
       routed.push(L("exit", undefined, 1));
       firstRouted = false;
@@ -700,6 +787,44 @@ function wrGuide(d: Device, t: Dict): Block[] {
   return blocks;
 }
 
+/** IPv6 settings of a PC or server (Packet Tracer: Desktop > IP Configuration > IPv6) and the tests to run from it. */
+function host6Blocks(d: Device, topo: Topology, t: Dict, an: Analysis): Block[] {
+  const info = an.v6.hosts.get(d.id);
+  if (!info || info.mode === "none") return [];
+  const lines: Line[] = [];
+  if (info.mode === "slaac") {
+    lines.push(L("IPv6 Configuration: Auto Config", t.why.hostSlaac));
+  } else {
+    const c = parseCidr6(d.ip6);
+    lines.push(L("IPv6 Configuration: Static", t.why.host6Static));
+    lines.push(c ? L(`IPv6 Address: ${fmtIp6(c.ip)}`) : NOTE("IPv6 Address: ?"));
+    if (c) lines.push(L(`Prefix Length: ${c.prefix}`));
+    const gwText = d.gateway6?.trim() || (info.gateway !== null ? fmtIp6(info.gateway) : info.router ? fmtIp6(info.router.cidr.ip) : "");
+    if (gwText) lines.push(L(`Default Gateway: ${parseIp6(gwText) !== null ? fmtIp6(parseIp6(gwText)!) : gwText}`, t.why.host6Gw));
+    const dns = d.dns6?.trim();
+    if (dns) lines.push(L(`DNS Server: ${parseIp6(dns) !== null ? fmtIp6(parseIp6(dns)!) : dns}`));
+  }
+  const blocks: Block[] = [{ id: "host6", title: t.blocks.host6, lines }];
+
+  const tests: Line[] = [];
+  if (info.mode === "slaac") tests.push(L("ipconfig /all", t.verify.cmdIpconfig6));
+  const own = info.router ? [info.router, ...an.v6.ifaces.filter((i) => i !== info.router)] : an.v6.ifaces;
+  own.forEach((i, idx) => {
+    tests.push(L(`ping ${fmtIp6(i.cidr.ip)}`, idx === 0 && info.router ? t.verify.pingGw6 : t.verify.pingRouter6));
+  });
+  let first = true;
+  for (const o of topo.devices) {
+    if (o.id === d.id || (o.kind !== "pc" && o.kind !== "server")) continue;
+    if (an.v6.hosts.get(o.id)?.mode !== "static") continue;
+    const c = parseCidr6(o.ip6);
+    if (!c) continue;
+    tests.push(L(`ping ${fmtIp6(c.ip)}`, first ? `${t.verify.pingRemote} (${o.hostname})` : o.hostname));
+    first = false;
+  }
+  if (tests.length) blocks.push({ id: "test6", title: t.blocks.hostTest6, lines: tests });
+  return blocks;
+}
+
 function hostGuide(d: Device, topo: Topology, t: Dict, an: Analysis) {
   const blocks: Block[] = [];
   // Joins a Wi-Fi network: the SSID and key come from the access point or wireless router it is linked to.
@@ -711,7 +836,8 @@ function hostGuide(d: Device, topo: Topology, t: Dict, an: Analysis) {
     blocks.push({ id: "wifi", title: t.blocks.wifiClient, lines });
   }
   const c = parseCidr(d.ip);
-  if (c || d.useDhcp) {
+  if (usesV6(topo)) blocks.push(...host6Blocks(d, topo, t, an));
+  if (usesV4(topo) && (c || d.useDhcp)) {
     const lines: Line[] = c && !d.useDhcp
       ? [L(`IP Address: ${intToIp(c.ip)}`, t.why.hostIp), L(`Subnet Mask: ${maskStr(c.prefix)}`)]
       : [L("IP Configuration: DHCP", t.why.hostDhcp)];

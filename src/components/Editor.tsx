@@ -12,7 +12,8 @@ import {
   type NodeChange,
 } from "@xyflow/react";
 import { dictionaries, fmt, type Lang } from "../i18n";
-import { analyze, lanNetworks, linkNetwork } from "../lib/analyze";
+import { analyze, lanNetworks, linkNetwork, linkNetwork6 } from "../lib/analyze";
+import { usesV4, usesV6 } from "../lib/ipv6";
 import { MODELS } from "../lib/catalog";
 import { EXAMPLE, exampleFor, exampleRedundant } from "../lib/example";
 import { parseCidr } from "../lib/net";
@@ -34,6 +35,7 @@ import { DeviceNode, KindIcon, LinkEdge, type DevNode, type LinkEdgeT } from "./
 import GuideOutput from "./GuideOutput";
 import Inspector, { type Selection } from "./Inspector";
 import PlanPanel from "./PlanPanel";
+import IpVersionPanel from "./IpVersionPanel";
 import PolicyPanel from "./PolicyPanel";
 import RedundancyPanel from "./RedundancyPanel";
 import RoutingPanel from "./RoutingPanel";
@@ -75,6 +77,7 @@ function EditorInner({ lang }: { lang: Lang }) {
   const [showNets, setShowNets] = useState(true);
   // Analysis, commands and network labels work on the topology translated for the chosen scheme.
   const effective = useMemo(() => applyScheme(topo), [topo]);
+  const analysis = useMemo(() => analyze(effective), [effective]);
   const [toast, setToast] = useState("");
   const [showWhy, setShowWhy] = useState(true);
   const { screenToFlowPosition, fitView } = useReactFlow();
@@ -104,11 +107,11 @@ function EditorInner({ lang }: { lang: Lang }) {
         id: d.id,
         type: "device",
         position: { x: d.x, y: d.y },
-        data: { device: d },
+        data: { device: d, ver: topo.ipVersion },
         measured: dims[d.id],
         selected: sel?.type === "device" && sel.id === d.id,
       })),
-    [topo.devices, sel, dims],
+    [topo.devices, topo.ipVersion, sel, dims],
   );
 
   const edges: LinkEdgeT[] = useMemo(
@@ -124,14 +127,16 @@ function EditorInner({ lang }: { lang: Lang }) {
         data: {
           aLabel: l.wireless ? "" : l.aPort,
           bLabel: l.wireless ? "" : l.bPort,
-          net: showNets ? (linkNetwork(effective, l) ?? undefined) : undefined,
+          net: showNets
+            ? (linkNetwork(effective, l) ?? (usesV6(effective) ? (linkNetwork6(effective, l, analysis.v6) ?? undefined) : undefined))
+            : undefined,
           wireless: l.wireless,
           wifi: l.wireless
             ? (topo.devices.find((d) => (d.id === l.a || d.id === l.b) && d.wifi)?.wifi?.ssid?.trim() ?? "")
             : undefined,
         },
       })),
-    [topo.links, topo.devices, sel, effective, showNets],
+    [topo.links, topo.devices, sel, effective, analysis, showNets],
   );
 
   const onNodesChange = useCallback((changes: NodeChange<DevNode>[]) => {
@@ -209,7 +214,6 @@ function EditorInner({ lang }: { lang: Lang }) {
     }
   };
 
-  const analysis = useMemo(() => analyze(effective), [effective]);
   const guides = useMemo(() => generate(effective, settings, t), [effective, settings, t]);
   const scheme = schemeOf(topo);
   const allIssues = useMemo(() => [...analysis.issues, ...settingsIssues(effective, settings)], [analysis, effective, settings]);
@@ -263,6 +267,8 @@ function EditorInner({ lang }: { lang: Lang }) {
       <section id="topology" className="mb-24 print:hidden">
         <H2 id="topology-h">{t.nav.topology}</H2>
 
+        <IpVersionPanel topo={topo} setTopo={setTopo} t={t} />
+
         <div className="mb-8 p-6 bg-slate-900 rounded-3xl border border-white/5">
           <h3 className="mb-2 text-lg font-bold text-blue-400 uppercase italic">{t.schemes.title}</h3>
           <p className="mb-5 text-sm text-slate-400 italic">{t.schemes.intro}</p>
@@ -291,8 +297,10 @@ function EditorInner({ lang }: { lang: Lang }) {
           </div>
         </div>
 
-        <RoutingPanel topo={topo} setTopo={setTopo} t={t} />
-        <RedundancyPanel topo={topo} effective={effective} setTopo={setTopo} t={t} onLoadExample={() => replaceTopology(exampleRedundant())} />
+        {usesV4(topo) && <RoutingPanel topo={topo} setTopo={setTopo} t={t} />}
+        {usesV4(topo) && (
+          <RedundancyPanel topo={topo} effective={effective} setTopo={setTopo} t={t} onLoadExample={() => replaceTopology(exampleRedundant())} />
+        )}
 
         <div className="flex flex-wrap items-center gap-3 mb-4">
           {MODELS.map((m) => (
@@ -533,7 +541,7 @@ function EditorInner({ lang }: { lang: Lang }) {
             </div>
           </div>
 
-          <PolicyPanel topo={topo} effective={effective} setTopo={setTopo} t={t} />
+          {usesV4(topo) && <PolicyPanel topo={topo} effective={effective} setTopo={setTopo} t={t} />}
         </div>
       </section>
 

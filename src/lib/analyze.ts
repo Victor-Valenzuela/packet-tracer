@@ -1,4 +1,16 @@
 import { isL3Device, isL3Switch, isRadioPort } from "./catalog";
+import {
+  type Cidr6,
+  fmtIp6,
+  inSameNet6,
+  isLinkLocal6,
+  isMulticast6,
+  key6,
+  parseCidr6,
+  parseIp6,
+  usesV4,
+  usesV6,
+} from "./ipv6";
 import type { Device, Issue, Link, Topology } from "./types";
 import {
   type Cidr,
@@ -131,7 +143,37 @@ export interface Analysis {
   hsrpGroups: HsrpPlan[];
   /** Parallel switch-to-switch cables, bundled or not. */
   bundles: Bundle[];
+  /** IPv6: interfaces, what each host gets from the router, and DHCPv6. Empty without IPv6. */
+  v6: V6Result;
 }
+
+export interface Iface6 {
+  deviceId: string;
+  port: string;
+  vlan?: number;
+  cidr: Cidr6;
+  raw: string;
+}
+
+export interface HostV6 {
+  mode: "slaac" | "static" | "none";
+  /** "2001:DB8:10::/64" */
+  net: string | null;
+  /** The router interface whose Router Advertisements the host hears. */
+  router: Iface6 | null;
+  /** Default gateway: the link-local address of that interface when it has one set. */
+  gateway: bigint | null;
+  /** DNS server and domain the router hands out by stateless DHCPv6 on that interface. */
+  dns: string | null;
+  domain: string | null;
+}
+
+export interface V6Result {
+  ifaces: Iface6[];
+  hosts: Map<string, HostV6>;
+}
+
+export const emptyV6 = (): V6Result => ({ ifaces: [], hosts: new Map() });
 
 /** Virtual gateway address of a network, when it has an HSRP group. */
 export function vipFor(t: Topology, key: string): number | null {
@@ -460,6 +502,8 @@ export function l2Segment(t: Topology, host: Device) {
   let vlan: number | undefined;
   /** Set when the host sits behind a wireless router: its LAN is a separate network of its own. */
   let wrLan: { cidr: Cidr; dev: Device } | null = null;
+  /** IPv6 interfaces of routers or multilayer switches that answer in this segment (they send the Router Advertisements). */
+  const gw6: { deviceId: string; port: string; vlan?: number }[] = [];
   const result = () => {
     // A network with HSRP answers on its virtual address too, and that is the one hosts use.
     for (const g of t.redundancy?.hsrp ?? []) {
@@ -467,7 +511,7 @@ export function l2Segment(t: Topology, host: Device) {
       const v = ipToInt(g.vip);
       if (n && v !== null && [...routerIps].some((ip) => inSameNet(n, ip))) routerIps.add(v);
     }
-    return { routerIps, hosts, vlan, wrLan };
+    return { routerIps, hosts, vlan, wrLan, gw6 };
   };
   const visited = new Set<string>();
   const stack: { sw: string; vlan: number }[] = [];
@@ -481,6 +525,7 @@ export function l2Segment(t: Topology, host: Device) {
       // Only reached through a routed port; VLAN-aware SVIs are handled in the traversal.
       const c = p.ports[peerPort]?.mode === "routed" ? parseCidr(p.ports[peerPort]?.ip) : null;
       if (c && v === null) routerIps.add(c.ip);
+      if (v === null && p.ports[peerPort]?.mode === "routed" && parseCidr6(p.ports[peerPort]?.ip6)) gw6.push({ deviceId: p.id, port: peerPort });
     } else if (p.kind === "internet") {
       const c = parseCidr(p.ports[peerPort]?.ip);
       if (c && v === null) routerIps.add(c.ip);
@@ -489,10 +534,12 @@ export function l2Segment(t: Topology, host: Device) {
       if (v === null) {
         const c = parseCidr(cfg?.ip);
         if (c && !cfg?.subifs?.length) routerIps.add(c.ip);
+        if (!cfg?.subifs?.length && parseCidr6(cfg?.ip6)) gw6.push({ deviceId: p.id, port: peerPort });
       } else {
         for (const s of cfg?.subifs ?? []) {
           const c = parseCidr(s.ip);
           if (c && s.vlan === v) routerIps.add(c.ip);
+          if (s.vlan === v && parseCidr6(s.ip6)) gw6.push({ deviceId: p.id, port: peerPort, vlan: s.vlan });
         }
       }
     }
@@ -536,6 +583,7 @@ export function l2Segment(t: Topology, host: Device) {
       for (const svi of s.svis ?? []) {
         const c = parseCidr(svi.ip);
         if (c && svi.vlan === v) routerIps.add(c.ip);
+        if (svi.vlan === v && parseCidr6(svi.ip6)) gw6.push({ deviceId: s.id, port: `Vlan${svi.vlan}`, vlan: svi.vlan });
       }
     }
     for (const port of connectedPorts(t, sw)) {
@@ -564,7 +612,7 @@ export function l2Segment(t: Topology, host: Device) {
   return result();
 }
 
-export function analyze(t: Topology): Analysis {
+function analyze4(t: Topology): Omit<Analysis, "v6"> {
   const issues: Issue[] = [];
   const ifaces = routerIfaces(t);
 
@@ -1171,4 +1219,207 @@ export function linkNetwork(t: Topology, l: { a: string; aPort: string; b: strin
     if (c && c.mode !== "trunk" && c.mode !== "routed" && c.vlan && c.vlan !== 1) vlans.add(c.vlan);
   }
   return vlans.size === 1 ? `${[...nets][0]} (VLAN ${[...vlans][0]})` : [...nets][0];
+}
+
+/** Codes of messages that only make sense with IPv4 addresses, hidden in IPv6-only mode. */
+const V4_ONLY = new Set(["portNoIp", "hostNoIp", "hostNoGw", "trunkNoSub"]);
+
+/** Analysis of the topology. IPv4 is always analysed; IPv6 is added when the topology uses it. */
+export function analyze(t: Topology): Analysis {
+  const base = analyze4(t);
+  if (!usesV6(t)) return { ...base, v6: emptyV6() };
+  const issues: Issue[] = [];
+  const v6 = analyze6(t, issues);
+  const own = usesV4(t) ? base.issues : base.issues.filter((i) => !V4_ONLY.has(i.code));
+  return { ...base, issues: [...own, ...issues], v6 };
+}
+
+/** Every IPv6 interface of routers and multilayer switches (physical ports, subinterfaces, SVIs, routed ports). */
+export function routerIfaces6(t: Topology): Iface6[] {
+  const out: Iface6[] = [];
+  const push = (deviceId: string, port: string, raw: string | undefined, vlan?: number) => {
+    const c = parseCidr6(raw);
+    if (c && raw) out.push({ deviceId, port, vlan, cidr: c, raw });
+  };
+  for (const d of t.devices) {
+    if (isL3Switch(d)) {
+      for (const s of d.svis ?? []) push(d.id, `Vlan${s.vlan}`, s.ip6, s.vlan);
+      for (const [port, cfg] of Object.entries(d.ports)) if (cfg.mode === "routed") push(d.id, port, cfg.ip6);
+      continue;
+    }
+    if (d.kind !== "router") continue;
+    for (const [port, cfg] of Object.entries(d.ports)) {
+      if (cfg.subifs?.length) for (const s of cfg.subifs) push(d.id, port, s.ip6, s.vlan);
+      else push(d.id, port, cfg.ip6);
+    }
+  }
+  return out;
+}
+
+/** The text of every IPv6 address written in the topology, with the device it belongs to. */
+function eachIp6(t: Topology, cb: (dev: Device, where: string, value: string) => void) {
+  for (const d of t.devices) {
+    for (const [port, c] of Object.entries(d.ports)) {
+      if (c.ip6?.trim()) cb(d, port, c.ip6);
+      for (const s of c.subifs ?? []) if (s.ip6?.trim()) cb(d, `${port}.${s.vlan}`, s.ip6);
+    }
+    for (const s of d.svis ?? []) if (s.ip6?.trim()) cb(d, `Vlan${s.vlan}`, s.ip6);
+    if (d.ip6?.trim()) cb(d, "IPv6", d.ip6);
+  }
+}
+
+function analyze6(t: Topology, issues: Issue[]): V6Result {
+  const ifaces = routerIfaces6(t);
+  const hosts = new Map<string, HostV6>();
+  const seen = new Map<string, string>();
+  const nameOf = (i: Iface6) => `${getDevice(t, i.deviceId)?.hostname ?? "?"} ${i.port}${i.vlan !== undefined && !i.port.startsWith("Vlan") ? `.${i.vlan}` : ""}`;
+
+  // --- syntax and duplicates of every address written
+  eachIp6(t, (dev, where, value) => {
+    const c = parseCidr6(value);
+    if (!c) {
+      issues.push({ level: "error", code: "badIp6", args: { dev: dev.hostname, where, value } });
+      return;
+    }
+    if (isLinkLocal6(c.ip)) issues.push({ level: "error", code: "v6GuaIsLl", args: { dev: dev.hostname, where, ip: fmtIp6(c.ip) } });
+    else if (isMulticast6(c.ip)) issues.push({ level: "error", code: "v6IsMulticast", args: { dev: dev.hostname, where } });
+    if (c.prefix !== 64 && c.prefix < 120) issues.push({ level: "warn", code: "v6Prefix", args: { dev: dev.hostname, where, prefix: c.prefix } });
+    const k = fmtIp6(c.ip);
+    const who = `${dev.hostname} ${where}`;
+    const prev = seen.get(k);
+    if (prev) issues.push({ level: "error", code: "dupIp", args: { ip: k, a: prev, b: who } });
+    else seen.set(k, who);
+  });
+
+  // --- link-local addresses: the same one may repeat on several interfaces of a device, but not on both ends of a cable
+  for (const d of t.devices) {
+    for (const [port, c] of Object.entries(d.ports)) {
+      if (!c.ll6?.trim()) continue;
+      const ll = parseIp6(c.ll6);
+      if (ll === null) issues.push({ level: "error", code: "badIp6", args: { dev: d.hostname, where: `${port} link-local`, value: c.ll6 } });
+      else if (!isLinkLocal6(ll)) issues.push({ level: "error", code: "v6LlInvalid", args: { dev: d.hostname, port, ip: fmtIp6(ll) } });
+    }
+  }
+  for (const l of t.links) {
+    const a = parseIp6(getDevice(t, l.a)?.ports[l.aPort]?.ll6);
+    const b = parseIp6(getDevice(t, l.b)?.ports[l.bPort]?.ll6);
+    if (a !== null && b !== null && a === b) {
+      issues.push({
+        level: "error",
+        code: "v6LlDupLink",
+        args: { a: `${getDevice(t, l.a)?.hostname} ${l.aPort}`, b: `${getDevice(t, l.b)?.hostname} ${l.bPort}`, ip: fmtIp6(a) },
+      });
+    }
+  }
+
+  // --- the same prefix on two interfaces of one device
+  const byDev = new Map<string, Map<string, Iface6>>();
+  for (const i of ifaces) {
+    const m = byDev.get(i.deviceId) ?? new Map<string, Iface6>();
+    const k = key6(i.cidr);
+    const prev = m.get(k);
+    if (prev) issues.push({ level: "error", code: "v6SamePrefix", args: { dev: getDevice(t, i.deviceId)?.hostname ?? "?", net: k, a: nameOf(prev), b: nameOf(i) } });
+    else m.set(k, i);
+    byDev.set(i.deviceId, m);
+  }
+
+  // --- stateless DHCPv6 on routers
+  for (const d of t.devices.filter((x) => x.kind === "router")) {
+    const flagged = Object.entries(d.ports).filter(([, c]) => c.dhcp6);
+    if (!flagged.length) continue;
+    const dns = d.dhcp6?.dns?.trim();
+    if (!dns) issues.push({ level: "warn", code: "dhcp6NoDns", args: { dev: d.hostname } });
+    else if (parseIp6(dns) === null) issues.push({ level: "error", code: "badIp6", args: { dev: d.hostname, where: "DHCPv6 DNS", value: dns } });
+    for (const [port] of flagged) {
+      if (!ifaces.some((i) => i.deviceId === d.id && i.port === port)) issues.push({ level: "warn", code: "dhcp6NoIp6", args: { dev: d.hostname, port } });
+    }
+  }
+
+  // --- hosts
+  const dhcp6Of = (i: Iface6): { dns: string; domain: string | null } | null => {
+    const dev = getDevice(t, i.deviceId);
+    const cfg = dev?.ports[i.port];
+    const dns = dev?.dhcp6?.dns?.trim();
+    return cfg?.dhcp6 && dns ? { dns, domain: dev?.dhcp6?.domain?.trim() || null } : null;
+  };
+  for (const h of t.devices) {
+    if (h.kind !== "pc" && h.kind !== "server") continue;
+    const auto = !!h.ip6Auto;
+    const fixed = h.ip6?.trim() ?? "";
+    if (!auto && !fixed && !h.ip6Static) {
+      hosts.set(h.id, { mode: "none", net: null, router: null, gateway: null, dns: null, domain: null });
+      if (connectedPorts(t, h.id).length) issues.push({ level: "warn", code: "hostNoIp6", args: { dev: h.hostname } });
+      continue;
+    }
+    if (!connectedPorts(t, h.id).length) {
+      issues.push({ level: "warn", code: "hostNoLink", args: { dev: h.hostname } });
+      hosts.set(h.id, { mode: auto ? "slaac" : "static", net: null, router: null, gateway: null, dns: null, domain: null });
+      continue;
+    }
+    const seg = l2Segment(t, h);
+    const near = seg.gw6
+      .map((g) => ifaces.find((i) => i.deviceId === g.deviceId && i.port === g.port && i.vlan === g.vlan))
+      .filter((i): i is Iface6 => !!i);
+    let router: Iface6 | null = near[0] ?? null;
+    let net: string | null = router ? key6(router.cidr) : null;
+    if (auto) {
+      if (!router) issues.push({ level: "warn", code: "slaacNoRouter", args: { dev: h.hostname } });
+      else if (router.cidr.prefix !== 64) issues.push({ level: "error", code: "slaacPrefix", args: { dev: h.hostname, net: key6(router.cidr) } });
+    } else {
+      const c = parseCidr6(fixed);
+      if (c) {
+        net = key6(c);
+        router = near.find((i) => inSameNet6(i.cidr, c.ip) && i.cidr.prefix === c.prefix) ?? null;
+        if (!router) issues.push({ level: "warn", code: "host6NoRouter", args: { dev: h.hostname, net: key6(c) } });
+        const gw = h.gateway6?.trim();
+        if (gw) {
+          const g = parseIp6(gw);
+          if (g === null) issues.push({ level: "error", code: "badIp6", args: { dev: h.hostname, where: "gateway", value: gw } });
+          else if (!isLinkLocal6(g) && !inSameNet6(c, g)) issues.push({ level: "error", code: "gwOutside", args: { dev: h.hostname, gw, net: key6(c) } });
+        }
+        const dns = h.dns6?.trim();
+        if (dns && parseIp6(dns) === null) issues.push({ level: "error", code: "badIp6", args: { dev: h.hostname, where: "DNS", value: dns } });
+      } else if (!fixed) {
+        issues.push({ level: "warn", code: "hostNoIp6", args: { dev: h.hostname } });
+      }
+    }
+    let gateway: bigint | null = null;
+    if (router) {
+      const ll = parseIp6(getDevice(t, router.deviceId)?.ports[router.port]?.ll6);
+      gateway = ll !== null && isLinkLocal6(ll) ? ll : null;
+    }
+    const d6 = auto && router ? dhcp6Of(router) : null;
+    hosts.set(h.id, { mode: auto ? "slaac" : "static", net, router, gateway, dns: d6?.dns ?? null, domain: d6?.domain ?? null });
+  }
+
+  // Two or more routing devices with IPv6: this tool does not build IPv6 routes between them.
+  if (new Set(ifaces.map((i) => i.deviceId)).size >= 2) issues.push({ level: "warn", code: "v6NoRoutes", args: {} });
+
+  return { ifaces, hosts };
+}
+
+/** Network of a cable for the canvas label, in IPv6. Trunks and subinterfaces carry several networks: no label. */
+export function linkNetwork6(
+  t: Topology,
+  l: { a: string; aPort: string; b: string; bPort: string },
+  v6: V6Result,
+): string | null {
+  const ends = [
+    [getDevice(t, l.a), l.aPort],
+    [getDevice(t, l.b), l.bPort],
+  ] as const;
+  const nets = new Set<string>();
+  for (const [d, port] of ends) {
+    if (!d) return null;
+    if (d.kind === "switch" && d.ports[port]?.mode === "trunk") return null;
+    if (d.kind === "router" && d.ports[port]?.subifs?.length) return null;
+    if (d.kind === "pc" || d.kind === "server") {
+      const n = v6.hosts.get(d.id)?.net;
+      if (n) nets.add(n);
+    } else if (d.kind === "router" || (isL3Switch(d) && d.ports[port]?.mode === "routed")) {
+      const c = parseCidr6(d.ports[port]?.ip6);
+      if (c) nets.add(key6(c));
+    }
+  }
+  return nets.size === 1 ? [...nets][0] : null;
 }

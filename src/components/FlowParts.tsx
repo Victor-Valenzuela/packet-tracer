@@ -10,9 +10,9 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { isL3Switch, modelById } from "../lib/catalog";
-import type { Device, DeviceKind } from "../lib/types";
+import type { Device, DeviceKind, IpVersion } from "../lib/types";
 
-export type DevNode = Node<{ device: Device }, "device">;
+export type DevNode = Node<{ device: Device; ver?: IpVersion }, "device">;
 export type LinkEdgeT = Edge<{ aLabel: string; bLabel: string; net?: string; wireless?: boolean; wifi?: string }, "link">;
 
 const COLORS: Record<DeviceKind, string> = {
@@ -96,9 +96,17 @@ export function DeviceNode({ data, selected }: NodeProps<DevNode>) {
       <p className="text-[10px] font-mono leading-tight" style={{ color }}>
         {modelById(d.model).label}
       </p>
-      {(d.kind === "pc" || d.kind === "server") && d.ip ? (
-        <p className="text-[10px] font-mono text-slate-400 leading-tight">{d.ip}</p>
-      ) : null}
+      {(d.kind === "pc" || d.kind === "server") &&
+        [
+          ...((data.ver ?? "v4") !== "v6" && d.ip?.trim() ? [d.ip.trim()] : []),
+          ...((data.ver ?? "v4") !== "v4" ? [d.ip6Auto ? "SLAAC" : (d.ip6?.trim() ?? "")] : []),
+        ]
+          .filter(Boolean)
+          .map((line) => (
+            <p key={line} className="text-[10px] font-mono text-slate-400 leading-tight">
+              {line}
+            </p>
+          ))}
       <Handle id="t" type="source" position={Position.Top} style={handleStyle} />
       <Handle id="r" type="source" position={Position.Right} style={handleStyle} />
       <Handle id="b" type="source" position={Position.Bottom} style={handleStyle} />

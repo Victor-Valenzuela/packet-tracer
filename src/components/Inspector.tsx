@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { fmt, netLabel, type Dict } from "../i18n";
 import { analyze, connectedPorts, dhcpCandidates, edgeNetworks, getDevice, networkTags, peerOf } from "../lib/analyze";
 import { isL3Switch, MODELS, modelById } from "../lib/catalog";
+import { ipVersion } from "../lib/ipv6";
 import { applyScheme, schemeOf } from "../lib/scheme";
 import { changeLinkPort, changeModel, disableEdge, enableEdge, freePort, removeDevice, removeLink, updateDevice, updatePort } from "../lib/topology";
 import { intToIp, usableHosts } from "../lib/net";
@@ -229,6 +230,70 @@ function WrLanSection({ d, setTopo, t }: { d: Device; setTopo: Props["setTopo"];
   );
 }
 
+/** IPv6 of a PC or server: automatic (SLAAC) or fixed. */
+function Host6Section({ d, setTopo, t }: { d: Device; setTopo: Props["setTopo"]; t: Dict }) {
+  const ti = t.inspector;
+  const mode = d.ip6Auto ? "auto" : d.ip6Static || d.ip6?.trim() ? "static" : "none";
+  const set = (patch: Partial<Device>) => setTopo((cur) => updateDevice(cur, d.id, patch));
+  return (
+    <div className="space-y-2 p-3 rounded-xl border border-violet-500/20 bg-violet-500/5">
+      <Field label={ti.ip6Mode}>
+        <select
+          className={inputCls}
+          value={mode}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v === "auto") set({ ip6Auto: true, ip6Static: false });
+            else if (v === "static") set({ ip6Auto: false, ip6Static: true });
+            else set({ ip6Auto: false, ip6Static: false });
+          }}
+        >
+          <option value="none">{ti.ip6None}</option>
+          <option value="auto">{ti.ip6Auto}</option>
+          <option value="static">{ti.ip6Static}</option>
+        </select>
+      </Field>
+      {mode === "static" && (
+        <>
+          <Field label={ti.ip6}>
+            <input className={inputCls} placeholder="2001:DB8:30::10/64" value={d.ip6 ?? ""} onChange={(e) => set({ ip6: e.target.value })} />
+          </Field>
+          <Field label={ti.gateway6}>
+            <input className={inputCls} placeholder="FE80::1" value={d.gateway6 ?? ""} onChange={(e) => set({ gateway6: e.target.value })} />
+          </Field>
+          <p className="text-[11px] text-slate-500 italic">{ti.gateway6Help}</p>
+          <Field label={ti.dns6}>
+            <input className={inputCls} placeholder="2001:DB8:30::10" value={d.dns6 ?? ""} onChange={(e) => set({ dns6: e.target.value })} />
+          </Field>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Stateless DHCPv6 of a router: what it hands out. Each interface decides whether to serve its clients. */
+function Dhcp6Section({ d, setTopo, t }: { d: Device; setTopo: Props["setTopo"]; t: Dict }) {
+  const ti = t.inspector;
+  const cfg = d.dhcp6 ?? { dns: "" };
+  const write = (patch: Partial<NonNullable<Device["dhcp6"]>>) =>
+    setTopo((cur) => updateDevice(cur, d.id, { dhcp6: { ...(cur.devices.find((x) => x.id === d.id)?.dhcp6 ?? { dns: "" }), ...patch } }));
+  return (
+    <div className="space-y-2 p-3 rounded-xl border border-amber-500/20 bg-amber-500/5">
+      <p className="text-[10px] font-bold tracking-widest text-amber-200 uppercase">{ti.dhcp6Title}</p>
+      <p className="text-[11px] text-slate-400 italic">{ti.dhcp6Help}</p>
+      <Field label={ti.dhcp6Pool}>
+        <input className={inputCls} placeholder="STATELESS" value={cfg.pool ?? ""} onChange={(e) => write({ pool: e.target.value })} />
+      </Field>
+      <Field label={ti.dhcp6Dns}>
+        <input className={inputCls} placeholder="2001:DB8:30::10" value={cfg.dns} onChange={(e) => write({ dns: e.target.value })} />
+      </Field>
+      <Field label={ti.dhcp6Domain}>
+        <input className={inputCls} placeholder="example.com" value={cfg.domain ?? ""} onChange={(e) => write({ domain: e.target.value })} />
+      </Field>
+    </div>
+  );
+}
+
 function EdgeSection({ d, topo, setTopo, t }: { d: Device; topo: Topology; setTopo: Props["setTopo"]; t: Dict }) {
   const ti = t.inspector;
   const edge = d.edge;
@@ -404,6 +469,9 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
   const model = modelById(d.model);
   const l3 = isL3Switch(d);
   const scheme = schemeOf(topo);
+  const ver = ipVersion(topo);
+  const v4 = ver !== "v6";
+  const v6 = ver !== "v4";
   // Routers wired to this device through a port that has subinterfaces (used to copy VLAN gateways).
   const subRouters: { dev: Device; subifs: NonNullable<Device["ports"][string]["subifs"]> }[] = [];
   for (const port of connectedPorts(topo, d.id)) {
@@ -438,7 +506,8 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
       </Field>
 
       {d.kind === "ap" && <p className="text-[11px] text-slate-400 italic">{ti.apHelp}</p>}
-      {(d.kind === "pc" || d.kind === "server" || d.kind === "wrouter") && (
+      {(d.kind === "pc" || d.kind === "server") && v6 && <Host6Section d={d} setTopo={setTopo} t={t} />}
+      {(d.kind === "pc" || d.kind === "server" || d.kind === "wrouter") && (v4 || d.kind === "wrouter") && (
         <>
           {d.kind === "wrouter" && (
             <>
@@ -509,7 +578,7 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
               <p className="text-[10px] font-bold tracking-widest text-cyan-300 uppercase">{ti.svis}</p>
               <p className="text-[11px] text-slate-400 italic">{scheme === "roas" ? ti.onlyCore : ti.svisHelp}</p>
               {(d.svis ?? []).map((sv, i) => (
-                <div key={i} className="flex gap-2">
+                <div key={i} className="flex flex-wrap gap-2">
                   <input
                     className={`${inputCls} !w-16`}
                     type="number"
@@ -519,12 +588,22 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
                     value={sv.vlan}
                     onChange={(e) => set({ svis: d.svis!.map((x, j) => (j === i ? { ...x, vlan: vlanNum(e.target.value) } : x)) })}
                   />
-                  <input
-                    className={inputCls}
-                    placeholder="192.168.10.1/24"
-                    value={sv.ip}
-                    onChange={(e) => set({ svis: d.svis!.map((x, j) => (j === i ? { ...x, ip: e.target.value } : x)) })}
-                  />
+                  {v4 && (
+                    <input
+                      className={`${inputCls} flex-1 min-w-[8rem]`}
+                      placeholder="192.168.10.1/24"
+                      value={sv.ip}
+                      onChange={(e) => set({ svis: d.svis!.map((x, j) => (j === i ? { ...x, ip: e.target.value } : x)) })}
+                    />
+                  )}
+                  {v6 && (
+                    <input
+                      className={`${inputCls} flex-1 min-w-[8rem]`}
+                      placeholder="2001:DB8:10::1/64"
+                      value={sv.ip6 ?? ""}
+                      onChange={(e) => set({ svis: d.svis!.map((x, j) => (j === i ? { ...x, ip6: e.target.value } : x)) })}
+                    />
+                  )}
                   <button className={btnCls} onClick={() => set({ svis: d.svis!.filter((_, j) => j !== i) })}>
                     ×
                   </button>
@@ -553,7 +632,7 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
           )}
 
           {l3 && scheme !== "roas" && <p className="text-[11px] text-slate-500 italic">{ti.mgmtRoasOnly}</p>}
-          {(!l3 || scheme === "roas") && (
+          {v4 && (!l3 || scheme === "roas") && (
           <div className="space-y-2">
             <label className="flex items-center gap-2 text-xs text-slate-300">
               <input
@@ -614,14 +693,15 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
         </div>
       )}
 
-      {d.kind === "router" && (
+      {d.kind === "router" && v6 && <Dhcp6Section d={d} setTopo={setTopo} t={t} />}
+      {d.kind === "router" && v4 && (
         <div className="space-y-2">
           <p className="text-[10px] font-bold tracking-widest text-slate-400 uppercase">Internet</p>
           <EdgeSection d={d} topo={topo} setTopo={setTopo} t={t} />
         </div>
       )}
 
-      {(d.kind === "router" || d.kind === "server" || l3) && (
+      {(d.kind === "router" || d.kind === "server" || l3) && v4 && (
         <div className="space-y-2">
           <p className="text-[10px] font-bold tracking-widest text-slate-400 uppercase">{ti.dhcpTitle}</p>
           <DhcpSection d={d} topo={topo} setTopo={setTopo} t={t} inactive={l3 && scheme === "roas"} />
@@ -648,16 +728,33 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
                   const subs = cfg.subifs ?? [];
                   return (
                     <>
-                      <div className={scheme === "roas" && subs.length ? "opacity-50" : ""}>
-                        <Field label={ti.routerIp}>
-                          <input className={inputCls} placeholder="10.0.12.1/30" value={cfg.ip ?? ""} onChange={(e) => upd({ ip: e.target.value })} />
-                        </Field>
+                      <div className={`space-y-2 ${scheme === "roas" && subs.length ? "opacity-50" : ""}`}>
+                        {v4 && (
+                          <Field label={ti.routerIp}>
+                            <input className={inputCls} placeholder="10.0.12.1/30" value={cfg.ip ?? ""} onChange={(e) => upd({ ip: e.target.value })} />
+                          </Field>
+                        )}
+                        {v6 && (
+                          <>
+                            <Field label={ti.ip6}>
+                              <input className={inputCls} placeholder="2001:DB8:10::1/64" value={cfg.ip6 ?? ""} onChange={(e) => upd({ ip6: e.target.value })} />
+                            </Field>
+                            <Field label={ti.ll6}>
+                              <input className={inputCls} placeholder="FE80::1" value={cfg.ll6 ?? ""} onChange={(e) => upd({ ll6: e.target.value })} />
+                            </Field>
+                            <p className="text-[11px] text-slate-500 italic">{ti.ll6Help}</p>
+                            <label className="flex items-center gap-2 text-xs text-slate-300">
+                              <input type="checkbox" checked={!!cfg.dhcp6} onChange={(e) => upd({ dhcp6: e.target.checked })} />
+                              {ti.dhcp6Port}
+                            </label>
+                          </>
+                        )}
                       </div>
                       <div className={`space-y-2 ${scheme === "core" ? "opacity-50" : ""}`}>
                         <p className="text-[10px] font-bold tracking-widest text-slate-400 uppercase">{ti.subifs}</p>
                         <p className="text-[11px] text-slate-400 italic">{scheme === "core" ? ti.onlyRoas : ti.subHelp}</p>
                         {subs.map((sb, i) => (
-                          <div key={i} className="flex gap-2">
+                          <div key={i} className="flex flex-wrap gap-2">
                             <input
                               className={`${inputCls} !w-16`}
                               type="number"
@@ -667,12 +764,22 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
                               value={sb.vlan}
                               onChange={(e) => upd({ subifs: subs.map((x, j) => (j === i ? { ...x, vlan: vlanNum(e.target.value) } : x)) })}
                             />
-                            <input
-                              className={inputCls}
-                              placeholder="192.168.20.1/24"
-                              value={sb.ip}
-                              onChange={(e) => upd({ subifs: subs.map((x, j) => (j === i ? { ...x, ip: e.target.value } : x)) })}
-                            />
+                            {v4 && (
+                              <input
+                                className={`${inputCls} flex-1 min-w-[8rem]`}
+                                placeholder="192.168.20.1/24"
+                                value={sb.ip}
+                                onChange={(e) => upd({ subifs: subs.map((x, j) => (j === i ? { ...x, ip: e.target.value } : x)) })}
+                              />
+                            )}
+                            {v6 && (
+                              <input
+                                className={`${inputCls} flex-1 min-w-[8rem]`}
+                                placeholder="2001:DB8:20::1/64"
+                                value={sb.ip6 ?? ""}
+                                onChange={(e) => upd({ subifs: subs.map((x, j) => (j === i ? { ...x, ip6: e.target.value } : x)) })}
+                              />
+                            )}
                             <button
                               className={btnCls}
                               onClick={() => {
@@ -745,9 +852,14 @@ export default function Inspector({ topo, setTopo, sel, t, onDeselect }: Props) 
                           {ti.routedCore}
                         </label>
                         {scheme === "roas" && <p className="text-[11px] text-slate-400 italic">{ti.onlyCore}</p>}
-                        {cfg.routed && (
+                        {cfg.routed && v4 && (
                           <Field label={ti.routerIp}>
                             <input className={inputCls} placeholder="10.0.20.2/30" value={cfg.ip ?? ""} onChange={(e) => upd({ ip: e.target.value })} />
+                          </Field>
+                        )}
+                        {cfg.routed && v6 && (
+                          <Field label={ti.ip6}>
+                            <input className={inputCls} placeholder="2001:DB8:20::2/64" value={cfg.ip6 ?? ""} onChange={(e) => upd({ ip6: e.target.value })} />
                           </Field>
                         )}
                       </div>

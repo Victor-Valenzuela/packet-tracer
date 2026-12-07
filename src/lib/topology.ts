@@ -257,6 +257,7 @@ export function isTopology(x: unknown): x is Topology {
   const t = x as Topology;
   if (!Array.isArray(t.devices) || !Array.isArray(t.links)) return false;
   if (t.scheme !== undefined && !["roas", "core", "advanced"].includes(t.scheme)) return false;
+  if (t.ipVersion !== undefined && !["v4", "v6", "dual"].includes(t.ipVersion)) return false;
   if (t.redundancy !== undefined && !Array.isArray(t.redundancy.hsrp)) return false;
   if (t.routing !== undefined && !["static", "rip", "ospf"].includes(t.routing.protocol)) return false;
   if (t.policy !== undefined && (typeof t.policy.enabled !== "boolean" || !Array.isArray(t.policy.blocked))) return false;

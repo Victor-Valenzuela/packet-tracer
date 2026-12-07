@@ -1,6 +1,7 @@
 import { fmt, type Dict } from "../i18n";
 import { bundlePorts, connectedPorts, getDevice, l2Segment, pairOf, peerOf, type Analysis } from "./analyze";
-import { isL3Device } from "./catalog";
+import { ifaceFull, isL3Device } from "./catalog";
+import { fmtIp6, key6, parseCidr6, parseIp6, usesV4, usesV6 } from "./ipv6";
 import { intToIp, ipToInt, netKey, parseCidr, type Cidr } from "./net";
 import type { Device, Issue, Settings, Topology } from "./types";
 
@@ -110,16 +111,19 @@ export function buildPlan(t: Topology, an: Analysis, s: Settings, d: Dict): Plan
     return c ? intToIp(c.ip) : `<${x.hostname}>`;
   };
 
+  const v4on = usesV4(t);
+  const v6on = usesV6(t);
+
   // 1. Interfaces and VLANs
   const links: PlanItem[] = [];
   for (const x of t.devices) {
-    if (isL3Device(x) || x.kind === "internet") {
+    if (v4on && (isL3Device(x) || x.kind === "internet")) {
       links.push(item("links", x.hostname, "show ip interface brief", p.e.ifaces, "info"));
     }
     if (x.kind === "switch") {
       const vl = [...(x.vlans ?? []).map((v) => v.id), ...(x.svis ?? []).map((v) => v.vlan)].filter((v, i, a) => v !== 1 && a.indexOf(v) === i);
       const ports = connectedPorts(t, x.id);
-      if (vl.length || ports.length) links.push(item("links", x.hostname, "show vlan brief", vl.length ? fmt(p.e.vlans, { vlans: vl.sort((a, b) => a - b).join(", ") }) : p.e.ifaces, "info"));
+      if (vl.length || ports.length) links.push(item("links", x.hostname, "show vlan brief", vl.length ? fmt(p.e.vlans, { vlans: vl.sort((a, b) => a - b).join(", ") }) : p.e.vlanDefault, "info"));
       const trunks = ports.filter((port) => x.ports[port]?.mode === "trunk");
       if (trunks.length) links.push(item("links", x.hostname, "show interfaces trunk", fmt(p.e.trunks, { ports: trunks.join(", ") }), "info"));
     }
@@ -232,6 +236,71 @@ export function buildPlan(t: Topology, an: Analysis, s: Settings, d: Dict): Plan
     }
   }
   push("redundancy", redundancy);
+
+  // 5c. IPv6: addresses, SLAAC and stateless DHCPv6
+  if (v6on) {
+    const ipv6: PlanItem[] = [];
+    const ndp: PlanItem[] = [];
+    const devs6 = [...new Set(an.v6.ifaces.map((i) => i.deviceId))];
+    for (const id of devs6) {
+      const x = getDevice(t, id);
+      if (!x) continue;
+      const mine = an.v6.ifaces.filter((i) => i.deviceId === id);
+      const lls = mine.map((i) => parseIp6(x.ports[i.port]?.ll6)).filter((v): v is bigint => v !== null);
+      const sameLl = lls.length >= 2 && lls.every((v) => v === lls[0]);
+      ipv6.push(
+        item("ipv6", x.hostname, "show ipv6 interface brief", fmt(sameLl ? p.e.v6IfaceSameLl : p.e.v6Iface, { n: mine.length, ll: lls[0] !== undefined ? fmtIp6(lls[0]) : "" }), "info"),
+      );
+      ipv6.push(item("ipv6", x.hostname, "show ipv6 route", fmt(p.e.v6Route, { nets: [...new Set(mine.map((i) => key6(i.cidr)))].join(", ") }), "info"));
+      const withDns = !!x.dhcp6?.dns?.trim();
+      for (const i of mine.filter((m) => x.ports[m.port]?.dhcp6 && withDns)) {
+        ipv6.push(item("ipv6", x.hostname, `show ipv6 interface ${ifaceFull(i.port)}`, fmt(p.e.v6Flags, { net: key6(i.cidr) }), "info"));
+      }
+      if (mine.some((m) => x.ports[m.port]?.dhcp6) && withDns) {
+        ipv6.push(item("ipv6", x.hostname, "show ipv6 dhcp pool", fmt(p.e.v6Pool, { dns: x.dhcp6!.dns.trim() }), "info"));
+        ipv6.push(item("ipv6", x.hostname, "show ipv6 dhcp interface", p.e.v6DhcpIf, "info"));
+      }
+    }
+    for (const h of hosts) {
+      const hv = an.v6.hosts.get(h.id);
+      if (!hv || hv.mode === "none") continue;
+      if (hv.mode === "slaac") {
+        ipv6.push(
+          item(
+            "ipv6",
+            h.hostname,
+            "ipconfig /all",
+            fmt(p.e.v6Slaac, { net: hv.net ?? "?", gw: hv.gateway !== null ? fmtIp6(hv.gateway) : p.e.v6GwAuto, dns: hv.dns ?? p.e.v6NoDns }),
+            "info",
+          ),
+        );
+      }
+      const own = hv.router ? [hv.router, ...an.v6.ifaces.filter((i) => i !== hv.router)] : an.v6.ifaces;
+      own.forEach((i, idx) => {
+        ipv6.push(item("ipv6", h.hostname, `ping ${fmtIp6(i.cidr.ip)}`, idx === 0 && hv.router ? fmt(p.e.v6PingGw, { ip: fmtIp6(i.cidr.ip) }) : fmt(p.e.v6PingOther, { ip: fmtIp6(i.cidr.ip) }), "ok"));
+      });
+      for (const o of hosts) {
+        if (o.id === h.id || an.v6.hosts.get(o.id)?.mode !== "static") continue;
+        const c = parseCidr6(o.ip6);
+        if (c) ipv6.push(item("ipv6", h.hostname, `ping ${fmtIp6(c.ip)}`, fmt(p.e.v6PingHost, { b: o.hostname }), "ok"));
+      }
+    }
+    push("ipv6", ipv6);
+
+    // What to look for in the Simulation Mode: an explanation of the packets, not a result to check.
+    const slaacHost = hosts.find((h) => an.v6.hosts.get(h.id)?.mode === "slaac" && an.v6.hosts.get(h.id)?.router);
+    if (slaacHost) {
+      const hv = an.v6.hosts.get(slaacHost.id)!;
+      const net = hv.net ?? "?";
+      const o = hv.dns ? 1 : 0;
+      ndp.push(item("ndp", slaacHost.hostname, "Simulation Mode → ICMPv6", fmt(p.e.ndpRsRa, { net, o }), "info"));
+      ndp.push(item("ndp", slaacHost.hostname, `ping ${fmtIp6(hv.router!.cidr.ip)}`, p.e.ndpNsNa, "info"));
+      const rtr = getDevice(t, hv.router!.deviceId);
+      if (rtr) ndp.push(item("ndp", rtr.hostname, "show ipv6 neighbors", p.e.ndpTable, "info"));
+      if (hv.dns) ndp.push(item("ndp", slaacHost.hostname, "Simulation Mode → DHCPv6", fmt(p.e.ndpDhcp6, { dns: hv.dns }), "info"));
+    }
+    push("ndp", ndp);
+  }
 
   // 6. DHCP
   const dhcp: PlanItem[] = [];
